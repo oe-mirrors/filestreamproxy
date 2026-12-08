@@ -15,3 +15,5 @@ transtreamproxy_SOURCES = \
 
 transtreamproxy_CXXFLAGS = $(LIBSDL_CFLAGS) -Wno-unused-result -D_GNU_SOURCE -D_FILE_OFFSET_BITS=64
 transtreamproxy_LDADD = $(LIBLTDL) -lpthread -lrt
+
+EXTRA_DIST = gigablue-dvbc-proxy.py
