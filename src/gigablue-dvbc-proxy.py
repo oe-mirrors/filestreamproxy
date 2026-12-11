@@ -3,7 +3,10 @@
 """DVB-C transcoding for the GigaBlue UHD UE 4K, with a loopback test mode."""
 
 import argparse
+from contextlib import closing, contextmanager, suppress
+import errno
 import fcntl
+import http.client
 import http.server
 import itertools
 import os
@@ -13,7 +16,6 @@ import select
 import socket
 import threading
 import time
-import urllib.request
 
 PACKET_SIZE = 188
 BLOCK = PACKET_SIZE * 128
@@ -21,6 +23,16 @@ SERVICE_REF_PATTERN = re.compile(r"1:0:[0-9a-fA-F]+(?::[0-9a-fA-F]+){7}:")
 VIDEO_TYPES = {0x01, 0x02, 0x10, 0x1B, 0x24, 0xEA}
 AUDIO_TYPES = {0x03, 0x04, 0x06, 0x0F, 0x11, 0x81, 0x8A}
 MAX_DISCOVERY_PACKETS = 32768
+STARTUP_RETRY_DELAY_MS = 200
+TRANSIENT_STARTUP_ERRNOS = {
+    errno.EAGAIN,
+    errno.EBUSY,
+    errno.ECONNABORTED,
+    errno.ECONNREFUSED,
+    errno.ECONNRESET,
+    errno.EINTR,
+    errno.ETIMEDOUT,
+}
 STOCK_PROXY = "/usr/bin/transtreamproxy"
 ENCODER_LOCK = "/var/run/gigablue-pmt-proxy.lock"
 PROTECTED_SETTINGS = {
@@ -30,6 +42,38 @@ PROTECTED_SETTINGS = {
     "config.parentalcontrol.configured",
     "config.parentalcontrol.servicepinactive",
 }
+
+class RetryableStartupError(RuntimeError):
+    pass
+
+
+def retryable_startup(error):
+    return (isinstance(error, (RetryableStartupError, TimeoutError,
+                               http.client.IncompleteRead, http.client.RemoteDisconnected))
+            or isinstance(error, OSError) and error.errno in TRANSIENT_STARTUP_ERRNOS)
+
+
+def watch_disconnect(connection):
+    poll = select.poll()
+    flags = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
+    poll.register(connection, flags)
+    return poll
+
+
+@contextmanager
+def open_upstream(service_ref):
+    with closing(http.client.HTTPConnection("127.0.0.1", 8001, timeout=4)) as connection:
+        connection.request("GET", "/" + service_ref, headers={"Connection": "close"})
+        # Retain the socket so cleanup can interrupt a blocked feeder read.
+        sock = connection.sock
+        with connection.getresponse() as upstream:
+            if upstream.status != 200:
+                message = f"Upstream returned HTTP {upstream.status}"
+                if upstream.status in (408, 429, 500, 502, 503, 504):
+                    raise RetryableStartupError(message)
+                raise RuntimeError(message)
+            yield upstream, sock
+
 
 def packet_pid(packet):
     return ((packet[1] & 31) << 8) | packet[2]
@@ -186,8 +230,7 @@ def packets(upstream):
 
 def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_timeout):
     service_id = int(service_ref.split(":")[3], 16)
-    url = "http://127.0.0.1:8001/" + service_ref
-    with urllib.request.urlopen(url, timeout=4) as upstream:
+    with open_upstream(service_ref) as (upstream, upstream_socket):
         incoming = packets(upstream)
         prefix, pmt_pid, section = discover_service(incoming, service_id)
         replacement, video_pid, audio_pid, pcr_pid = make_pmt(section)
@@ -198,6 +241,7 @@ def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_t
                  "input_scrambled": 0, "input_av_counter_gaps": 0}
         stop = threading.Event()
         pumping = threading.Event()
+        feed_finished = threading.Event()
         errors = []
         start_entering = threading.Event()
         start_caller = threading.get_native_id()
@@ -246,7 +290,10 @@ def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_t
                     while pending and not stop.is_set():
                         if not any(events & select.POLLOUT for _, events in poll.poll(100)):
                             continue
-                        written = os.write(fd, pending)
+                        try:
+                            written = os.write(fd, pending)
+                        except BlockingIOError:
+                            continue
                         if written % PACKET_SIZE:
                             raise RuntimeError(f"Driver accepted a partial packet ({written} bytes)")
                         del pending[:written]
@@ -256,7 +303,9 @@ def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_t
                             pumping.set()
             except Exception as error:
                 if not stop.is_set():
-                    errors.append(str(error))
+                    errors.append(error)
+            finally:
+                feed_finished.set()
                 pumping.set()
 
         worker = threading.Thread(target=feed)
@@ -266,32 +315,39 @@ def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_t
                 fcntl.ioctl(fd, cmd, val)
             if start_mode != "before":
                 worker.start()
-                if start_mode == "prefill" and (not pumping.wait(5) or errors):
-                    raise RuntimeError("Could not begin encoder input: " + repr(errors))
+                if start_mode == "prefill":
+                    if not pumping.wait(5):
+                        raise RetryableStartupError("Encoder input did not begin")
+                    if errors:
+                        raise errors[0]
+                    if not first_write:
+                        return False
             start = time.monotonic()
             start_entering.set()
             result = fcntl.ioctl(fd, 100, 0)
+            started = True
             if start_mode == "before":
                 worker.start()
-            started = True
             print("start ioctl", result, "duration", round(time.monotonic() - start, 3),
                   "PMT bytes", len(section), "to", len(replacement) if rewrite else len(section), flush=True)
             reader = select.poll()
             reader.register(fd, select.POLLIN)
-            client = select.poll()
-            disconnect = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
-            client.register(handler.connection, disconnect)
+            client = watch_disconnect(handler.connection)
             deadline = time.monotonic() + startup_timeout
-            while time.monotonic() < deadline and (seconds != 14 or stats["output"] < 188 * 4096) and not errors:
+            while (time.monotonic() < deadline and (seconds != 14 or stats["output"] < 188 * 4096)
+                   and not feed_finished.is_set()):
                 if client.poll(0):
                     break
                 for _, flags in reader.poll(80):
                     if flags & select.POLLIN:
-                        data = os.read(fd, BLOCK)
+                        try:
+                            data = os.read(fd, BLOCK)
+                        except BlockingIOError:
+                            continue
                         if data:
                             if not stats["output"]:
                                 if len(data) < 188 or data[0] != 0x47:
-                                    raise RuntimeError("Encoder output did not begin with a TS packet")
+                                    raise RetryableStartupError("Encoder output did not begin with a TS packet")
                                 handler.stream_started = True
                                 handler.send_response(200)
                                 handler.send_header("Content-Type", "video/MP2T")
@@ -300,12 +356,16 @@ def encode_attempt(handler, service_ref, rewrite, start_mode, seconds, startup_t
                                 deadline = time.monotonic() + seconds if seconds else float("inf")
                             handler.wfile.write(data)
                             stats["output"] += len(data)
+            if errors:
+                raise errors[0]
             return bool(stats["output"])
         finally:
             stop.set()
             try:
                 if worker.ident is not None:
-                    worker.join(timeout=5)
+                    with suppress(OSError):
+                        upstream_socket.shutdown(socket.SHUT_RDWR)
+                    worker.join()
                 if started:
                     fcntl.ioctl(fd, 200, 0)
             finally:
@@ -342,9 +402,7 @@ def streaming_is_protected():
 
 def acquire_encoder(lock, connection, timeout=8):
     """Allow the previous stream time to finish releasing the encoder."""
-    disconnect = select.poll()
-    flags = select.POLLHUP | select.POLLERR | getattr(select, "POLLRDHUP", 0)
-    disconnect.register(connection, flags)
+    disconnect = watch_disconnect(connection)
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -384,20 +442,25 @@ def make_handler(rewrite, start_mode, seconds, attempts, startup_timeout, inetd=
                 if not acquired:
                     self.send_error(503, "Transcoding encoder is already in use")
                     return
+                disconnect = watch_disconnect(self.connection)
                 for attempt in range(1, attempts + 1):
+                    if disconnect.poll(0):
+                        return
                     print("encoder attempt", attempt, flush=True)
                     try:
                         if encode_attempt(self, service_ref, rewrite, start_mode, seconds, startup_timeout):
                             return
-                    except (BrokenPipeError, ConnectionResetError, TimeoutError):
-                        return
-                    except (OSError, RuntimeError, ValueError) as error:
+                    except (OSError, http.client.HTTPException, RuntimeError, ValueError) as error:
                         self.log_error("Transcoding setup failed: %s", error)
-                        if not self.stream_started:
+                        if self.stream_started or disconnect.poll(0):
+                            return
+                        if not retryable_startup(error):
                             self.send_error(503, "Transcoding setup failed")
+                            return
+                    if attempt < attempts and disconnect.poll(STARTUP_RETRY_DELAY_MS):
                         return
-                    if select.select([self.connection], [], [], 0)[0] and not self.connection.recv(1, socket.MSG_PEEK):
-                        return
+                if disconnect.poll(0):
+                    return
             self.send_error(503, "Encoder produced no transport stream")
     return Handler
 
